@@ -10,7 +10,8 @@
  * "Uncategorised" is the point — no grouping by lead, user, or product, just
  * newest-first tiles. Source photos are emitted immediately before the look
  * they produced, so before/after pairs stay adjacent without imposing any
- * structure on the grid.
+ * structure on the grid. Clicking a tile opens VaultCustomerPanel: the
+ * customer behind it and everything else they've produced.
  *
  * The export is batched (see the download route for why). This keeps that
  * invisible: one click walks every batch in turn and hands each finished
@@ -36,6 +37,7 @@ import {
   supportsDirectExport,
   type VaultExportProgress,
 } from "@/lib/vault-export";
+import VaultCustomerPanel from "@/components/admin/VaultCustomerPanel";
 
 interface VaultItem {
   id: string;
@@ -97,6 +99,7 @@ export default function VaultGallery({ pathKey }: { pathKey: string }) {
   const [exportBatch, setExportBatch] = useState<number>(ASSUMED_EXPORT_BATCH);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [selected, setSelected] = useState<VaultItem | null>(null);
 
   const [exportState, setExportState] = useState<ExportState | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -193,11 +196,22 @@ export default function VaultGallery({ pathKey }: { pathKey: string }) {
 
   async function handleLock() {
     cancelExport();
+    setSelected(null);
     await fetch(api("unlock"), { method: "DELETE" }).catch(() => {});
     setItems([]);
     setTotals(null);
     setStatus("locked");
   }
+
+  // Stable identities: the panel's fetch effect depends on these, and this
+  // component re-renders on every export progress tick.
+  const closePanel = useCallback(() => setSelected(null), []);
+  const lockFromPanel = useCallback(() => {
+    setSelected(null);
+    setItems([]);
+    setTotals(null);
+    setStatus("locked");
+  }, []);
 
   async function selectKind(nextKind: KindFilter) {
     if (nextKind === kind) return;
@@ -486,13 +500,12 @@ export default function VaultGallery({ pathKey }: { pathKey: string }) {
         <>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {items.map((item) => (
-              <a
+              <button
                 key={item.id}
-                href={item.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={`${item.kind === "source" ? "Customer photo" : "Generated look"} — ${new Date(item.createdAt).toLocaleString()}`}
-                className="group relative aspect-square overflow-hidden rounded-xl border border-white/10 bg-white/5"
+                type="button"
+                onClick={() => setSelected(item)}
+                title={`${item.kind === "source" ? "Customer photo" : "Generated look"} — ${new Date(item.createdAt).toLocaleString()} — view customer`}
+                className="group relative aspect-square overflow-hidden rounded-xl border border-white/10 bg-white/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
@@ -516,12 +529,26 @@ export default function VaultGallery({ pathKey }: { pathKey: string }) {
                   )}
                   {item.kind === "source" ? "Photo" : "Look"}
                 </span>
-                <span className="absolute inset-x-0 bottom-0 translate-y-full bg-gradient-to-t from-black/90 to-transparent px-2 pb-1.5 pt-4 text-[10px] text-white/70 transition-transform duration-200 group-hover:translate-y-0">
-                  {new Date(item.createdAt).toLocaleDateString()}
+                <span className="absolute inset-x-0 bottom-0 flex translate-y-full items-center justify-between gap-2 bg-gradient-to-t from-black/90 to-transparent px-2 pb-1.5 pt-4 text-[10px] text-white/70 transition-transform duration-200 group-hover:translate-y-0 group-focus-visible:translate-y-0">
+                  <span>{new Date(item.createdAt).toLocaleDateString()}</span>
+                  <span className="flex items-center gap-1 font-semibold text-white">
+                    <UserRound className="h-2.5 w-2.5" />
+                    Customer
+                  </span>
                 </span>
-              </a>
+              </button>
             ))}
           </div>
+
+          {selected && (
+            <VaultCustomerPanel
+              key={selected.generationId}
+              seed={selected}
+              api={api}
+              onClose={closePanel}
+              onLocked={lockFromPanel}
+            />
+          )}
 
           {nextOffset !== null && (
             <div className="flex justify-center pb-4">

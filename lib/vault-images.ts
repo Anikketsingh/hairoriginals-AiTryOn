@@ -5,7 +5,8 @@
  * its bulk export (app/api/admin/vault/[key]/{gallery,download}). Keeping the
  * query in one place is what makes "Download all" actually match what the
  * gallery shows — the same failure mode lib/lead-filters.ts exists to prevent
- * for the CRM list and its Excel export.
+ * for the CRM list and its Excel export. The per-customer drill-down
+ * (lib/vault-customer.ts) reuses its row-to-images step too.
  *
  * An "image" here is one side of one generation: the customer's captured photo
  * (`sources` bucket) or the look the model produced (`results` bucket). Both
@@ -53,13 +54,46 @@ export function parseKind(value: string | null): VaultKindFilter {
   return VAULT_KINDS.includes(value as VaultKindFilter) ? (value as VaultKindFilter) : "all";
 }
 
-interface GenerationRow {
+/** The columns of a `generations` row that locate its images. */
+export const VAULT_IMAGE_COLUMNS =
+  "id, created_at, source_image_path, source_mime_type, result_image_path, result_mime_type";
+
+export interface VaultGenerationRow {
   id: string;
   created_at: string;
   source_image_path: string | null;
   source_mime_type: string | null;
   result_image_path: string | null;
   result_mime_type: string | null;
+}
+
+/**
+ * The stored images of one generation, of the requested kind. A side whose
+ * upload failed (a null path) yields nothing.
+ */
+export function imagesOfGeneration(row: VaultGenerationRow, kind: VaultKindFilter): VaultImage[] {
+  const images: VaultImage[] = [];
+
+  // Source first so a customer's own photo sits immediately before the look
+  // it produced — the pairing survives even in the flat, uncategorised grid.
+  for (const imageKind of ["source", "result"] as const) {
+    if (kind !== "all" && kind !== imageKind) continue;
+    const config = KIND_CONFIG[imageKind];
+    const path = row[config.column];
+    if (!path) continue;
+
+    images.push({
+      id: `${row.id}:${imageKind}`,
+      generationId: row.id,
+      kind: imageKind,
+      bucket: config.bucket,
+      path,
+      mimeType: row[config.mimeColumn],
+      createdAt: row.created_at,
+    });
+  }
+
+  return images;
 }
 
 /**
@@ -89,38 +123,15 @@ export async function fetchVaultImages(
 ): Promise<{ images: VaultImage[]; generationsReturned: number }> {
   const { data, error } = await supabaseAdmin
     .from("generations")
-    .select(
-      "id, created_at, source_image_path, source_mime_type, result_image_path, result_mime_type"
-    )
+    .select(VAULT_IMAGE_COLUMNS)
     .or(kindFilter(kind))
     .order("created_at", { ascending: false })
     .range(offset, offset + limit - 1);
 
   if (error) throw new Error(`Failed to list vault images: ${error.message}`);
 
-  const rows = (data ?? []) as GenerationRow[];
-  const images: VaultImage[] = [];
-
-  for (const row of rows) {
-    // Source first so a customer's own photo sits immediately before the look
-    // it produced — the pairing survives even in the flat, uncategorised grid.
-    for (const imageKind of ["source", "result"] as const) {
-      if (kind !== "all" && kind !== imageKind) continue;
-      const config = KIND_CONFIG[imageKind];
-      const path = row[config.column];
-      if (!path) continue;
-
-      images.push({
-        id: `${row.id}:${imageKind}`,
-        generationId: row.id,
-        kind: imageKind,
-        bucket: config.bucket,
-        path,
-        mimeType: row[config.mimeColumn],
-        createdAt: row.created_at,
-      });
-    }
-  }
+  const rows = (data ?? []) as VaultGenerationRow[];
+  const images = rows.flatMap((row) => imagesOfGeneration(row, kind));
 
   return { images, generationsReturned: rows.length };
 }
