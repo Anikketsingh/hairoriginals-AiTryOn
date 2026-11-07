@@ -33,6 +33,19 @@ const MAX_AGE_SECONDS = 60 * 60 * 24 * 90;
  */
 const ALLOW_PAID_UPGRADE = true;
 
+/**
+ * utm_source on the QR codes and links that HO Connect (HairOriginals' salon
+ * partner app) gives each partner. Those links also carry
+ * utm_campaign=<partner code> (e.g. HOC00042) and utm_content=<salon name>.
+ * Must match TRYON_UTM_SOURCE in HO Connect's packages/shared/src/tryon.ts.
+ */
+export const PARTNER_UTM_SOURCE = "ho_connect";
+
+/** Did this visit come from an HO Connect partner's QR code or link? */
+export function isPartnerReferral(attr: Attribution | null | undefined): boolean {
+  return attr?.utm_source === PARTNER_UTM_SOURCE;
+}
+
 /** Query params we lift off the landing URL, in payload order. */
 export const PARAM_KEYS = [
   "utm_source",
@@ -110,11 +123,16 @@ export function parseAttribution(search: string, referrer: string, url: string):
 }
 
 /**
- * Should `next` replace what we already stored? First-touch wins, except that a
- * campaign-tagged arrival may upgrade an untagged one (see ALLOW_PAID_UPGRADE).
+ * Should `next` replace what we already stored? First-touch wins, except that:
+ * - a campaign-tagged arrival may upgrade an untagged one (see ALLOW_PAID_UPGRADE);
+ * - a partner salon's QR beats any earlier non-partner touch. Scanning it is a
+ *   deliberate, in-person referral, and the salon is paid on these leads, so
+ *   an ad the customer clicked weeks ago must not take the credit. Between two
+ *   partners the first keeps it, as in HO Connect itself.
  */
 export function shouldReplace(existing: Attribution | null, next: Attribution): boolean {
   if (!existing) return true;
+  if (isPartnerReferral(next)) return !isPartnerReferral(existing);
   return ALLOW_PAID_UPGRADE && !existing.paid && next.paid;
 }
 

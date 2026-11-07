@@ -13,7 +13,7 @@
  * Server-only (pure — no I/O).
  */
 
-import { PARAM_KEYS, type Attribution } from "@/lib/attribution";
+import { isPartnerReferral, PARAM_KEYS, type Attribution } from "@/lib/attribution";
 
 /**
  * Sent as BOTH the touchpoint's `source` and its `campaign`.
@@ -129,7 +129,15 @@ function buildNote(payload: Record<string, unknown>): string {
   const kiosk = payload.kiosk as { name?: string; location?: string | null } | null | undefined;
   const where = kiosk?.name ? ` at kiosk ${kiosk.name}${kiosk.location ? ` (${kiosk.location})` : ""}` : "";
   const interests = payload.interests as { homeTrial?: boolean; photosSent?: boolean } | undefined;
+  // Partner salon (HO Connect QR): put it in the note too, which the CRM shows on
+  // the lead's timeline, so agents see it without opening the marketing panel.
+  const attribution = payload.attribution as Attribution | null | undefined;
+  const partner =
+    isPartnerReferral(attribution) && attribution?.utm_campaign
+      ? `referred by HO Connect partner ${attribution.utm_campaign}${attribution.utm_content ? ` (${attribution.utm_content})` : ""}`
+      : null;
   const flags = [
+    partner,
     interests?.homeTrial ? "wants home trial (standee offer)" : null,
     interests?.photosSent ? "photos sent" : null,
   ].filter(Boolean);

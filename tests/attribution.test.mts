@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import {
   ATTR_COOKIE,
   deserializeAttribution,
+  isPartnerReferral,
   parseAttribution,
   readAttributionCookie,
   readClientAttribution,
@@ -132,6 +133,37 @@ test("a campaign click upgrades a bare direct first touch", () => {
   assert.equal(direct.paid, false);
   assert.equal(shouldReplace(direct, fromAd), true);
   assert.equal(shouldReplace(fromAd, direct), false, "an ad touch is never downgraded");
+});
+
+/** An HO Connect partner salon's try-on QR, as HO Connect generates it. */
+const PARTNER_SEARCH = "?utm_source=ho_connect&utm_medium=partner_qr&utm_campaign=HOC00042&utm_content=glamour-salon";
+const PARTNER_URL = `https://aitryon.hairoriginals.com/${PARTNER_SEARCH}`;
+
+test("a partner salon's QR is recognised and keeps its tags", () => {
+  const attr = parseAttribution(PARTNER_SEARCH, "", PARTNER_URL);
+
+  assert.equal(isPartnerReferral(attr), true);
+  assert.equal(attr.utm_campaign, "HOC00042");
+  assert.equal(attr.utm_content, "glamour-salon");
+  assert.equal(attr.utm_medium, "partner_qr");
+  assert.equal(isPartnerReferral(parseAttribution(AD_SEARCH, "", AD_URL)), false);
+  assert.equal(isPartnerReferral(null), false);
+});
+
+test("a partner salon's QR beats an earlier ad or organic visit", () => {
+  // The salon is paid on these leads: an ad clicked weeks ago must not take the credit.
+  const partner = parseAttribution(PARTNER_SEARCH, "", PARTNER_URL);
+
+  assert.equal(shouldReplace(parseAttribution(AD_SEARCH, "", AD_URL), partner), true);
+  assert.equal(shouldReplace(parseAttribution("", "", "https://aitryon.hairoriginals.com/"), partner), true);
+  assert.equal(shouldReplace(partner, parseAttribution(AD_SEARCH, "", AD_URL)), false, "a later ad doesn't take it back");
+});
+
+test("between two partner salons, the first keeps the customer", () => {
+  const first = parseAttribution(PARTNER_SEARCH, "", PARTNER_URL);
+  const second = parseAttribution(PARTNER_SEARCH.replace("HOC00042", "HOC00007"), "", PARTNER_URL);
+
+  assert.equal(shouldReplace(first, second), false);
 });
 
 test("with nothing stored, anything is written", () => {
