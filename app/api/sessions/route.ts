@@ -17,6 +17,7 @@ import { getClientIp, checkSessionRateLimit } from "@/lib/rate-limit";
 import { recordAnalyticsEvent } from "@/lib/analytics";
 import { getDeviceCookie, setDeviceCookie } from "@/lib/device-cookie";
 import { maintenanceGuard } from "@/lib/maintenance";
+import { syncSessionAttributionAfter } from "@/lib/attribution-store";
 
 // Body is optional in practice (a bare POST with no body is valid — the
 // fingerprint just won't be captured), so this is validated directly with
@@ -87,6 +88,7 @@ export async function POST(request: NextRequest) {
         { status: 200 }
       );
       setDeviceCookie(response, existing.session_token);
+      syncSessionAttributionAfter(request, existing.id);
       return response;
     }
 
@@ -122,6 +124,7 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
     setDeviceCookie(response, session.session_token);
+    syncSessionAttributionAfter(request, session.id);
     return response;
   } catch (err) {
     console.error("[/api/sessions] Unexpected error:", err);

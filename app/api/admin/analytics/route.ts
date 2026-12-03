@@ -1,13 +1,49 @@
 /**
  * GET /api/admin/analytics
  *
- * Computes funnel metrics and conversion rates across all stages.
+ * Cohort funnel + marketing attribution report. Thin wrapper over the
+ * marketing_report() RPC (supabase/migrations/20261203000001_marketing_attribution.sql),
+ * which does all aggregation in Postgres.
+ *
+ * Query:
+ *   dateFrom, dateTo   YYYY-MM-DD in REPORTING_TIMEZONE — the cohort is the
+ *                      visitors whose FIRST visit falls in this range
+ *   model              first | last   (attribution model, default first)
+ *   group              a Dimension    (default channel)
+ *   f.<dimension>      drill-down filters, e.g. f.channel=paid_social
+ *   format=csv         download the grouped rows as CSV
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { requireAdmin } from "@/lib/admin-auth";
-import { endOfDayIso, startOfDayIso } from "@/lib/date-range";
+import { endOfDayIso, REPORTING_TIMEZONE, startOfDayIso } from "@/lib/date-range";
+import {
+  DIMENSIONS,
+  DIMENSION_LABELS,
+  FILTER_DIMENSIONS,
+  pct,
+  rowLabel,
+  type MarketingReport,
+} from "@/lib/marketing";
+
+const querySchema = z.object({
+  model: z.enum(["first", "last"]).default("first"),
+  group: z.enum(DIMENSIONS).default("channel"),
+});
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? "" : String(value);
+  // Neutralise spreadsheet formula injection from attacker-controlled UTM values.
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function rate(a: number, b: number): string {
+  const v = pct(a, b);
+  return v === null ? "" : v.toFixed(1);
+}
 
 export async function GET(request: NextRequest) {
   const admin = await requireAdmin(["super_admin", "content_manager"]);
@@ -15,60 +51,103 @@ export async function GET(request: NextRequest) {
 
   try {
     const params = new URL(request.url).searchParams;
-    // Both ends resolve in REPORTING_TIMEZONE so the window matches the
-    // calendar day the admin picked, and so analytics totals agree with the
-    // CRM list (lib/lead-filters.ts) for the same date range.
-    const fromIso = startOfDayIso(params.get("dateFrom")?.trim());
-    const toIso = endOfDayIso(params.get("dateTo")?.trim());
-
-    // device_sessions has no created_at — first_seen is its creation timestamp.
-    let sessionsQuery = supabaseAdmin.from("device_sessions").select("id", { count: "exact", head: true });
-    let genQuery = supabaseAdmin.from("generations").select("id", { count: "exact", head: true }).eq("status", "completed");
-    let usersQuery = supabaseAdmin.from("users").select("id", { count: "exact", head: true });
-    let leadsQuery = supabaseAdmin.from("leads").select("id", { count: "exact", head: true });
-
-    if (fromIso) {
-      sessionsQuery = sessionsQuery.gte("first_seen", fromIso);
-      genQuery = genQuery.gte("created_at", fromIso);
-      usersQuery = usersQuery.gte("created_at", fromIso);
-      leadsQuery = leadsQuery.gte("created_at", fromIso);
+    const parsed = querySchema.safeParse({
+      model: params.get("model") || undefined,
+      group: params.get("group") || undefined,
+    });
+    if (!parsed.success) {
+      return NextResponse.json({ error: "Invalid model or group." }, { status: 400 });
     }
-    if (toIso) {
-      sessionsQuery = sessionsQuery.lte("first_seen", toIso);
-      genQuery = genQuery.lte("created_at", toIso);
-      usersQuery = usersQuery.lte("created_at", toIso);
-      leadsQuery = leadsQuery.lte("created_at", toIso);
+    const { model, group } = parsed.data;
+
+    const filters: Record<string, string> = {};
+    for (const dim of FILTER_DIMENSIONS) {
+      const value = params.get(`f.${dim}`);
+      if (value !== null && value.length <= 500) filters[dim] = value;
     }
 
-    const [sessionsRes, genRes, usersRes, leadsRes] = await Promise.all([
-      sessionsQuery,
-      genQuery,
-      usersQuery,
-      leadsQuery,
-    ]);
+    const isCsv = params.get("format") === "csv";
 
-    const totalSessions = sessionsRes.count ?? 0;
-    const totalGenerations = genRes.count ?? 0;
-    const totalUsers = usersRes.count ?? 0;
-    const totalLeads = leadsRes.count ?? 0;
+    const { data, error } = await supabaseAdmin.rpc("marketing_report", {
+      p_from: startOfDayIso(params.get("dateFrom")?.trim()),
+      p_to: endOfDayIso(params.get("dateTo")?.trim()),
+      p_model: model,
+      p_group: group,
+      p_filters: filters,
+      p_tz: REPORTING_TIMEZONE,
+      p_limit: isCsv ? 5000 : 300,
+    });
 
-    const guestToGenRate = totalSessions > 0 ? ((totalGenerations / totalSessions) * 100).toFixed(1) : "0.0";
-    const genToLoginRate = totalGenerations > 0 ? ((totalUsers / totalGenerations) * 100).toFixed(1) : "0.0";
-    const stage3ToLeadRate = totalUsers > 0 ? ((totalLeads / totalUsers) * 100).toFixed(1) : "0.0";
+    if (error) {
+      console.error("[/api/admin/analytics] RPC error:", error.message);
+      const missing = /marketing_report|function .* does not exist/i.test(error.message);
+      return NextResponse.json(
+        {
+          error: missing
+            ? "The marketing report isn't installed yet. Apply migration 20261203000001_marketing_attribution.sql."
+            : "Failed to compute the marketing report.",
+        },
+        { status: 500 }
+      );
+    }
 
-    return NextResponse.json({
-      totalSessions,
-      totalGenerations,
-      totalUsers,
-      totalLeads,
-      conversionRates: {
-        guestToGenRate: Number(guestToGenRate),
-        genToLoginRate: Number(genToLoginRate),
-        stage3ToLeadRate: Number(stage3ToLeadRate),
+    const report = data as MarketingReport;
+
+    if (!isCsv) return NextResponse.json(report);
+
+    const header = [
+      DIMENSION_LABELS[group],
+      "Visitors",
+      "Tried on",
+      "Try-on rate %",
+      "Total try-ons",
+      "Signed in",
+      "Sign-in rate % (of visitors)",
+      "Sign-in rate % (of tried on)",
+      "Buying intent",
+      "Leads",
+      "Contacted",
+      "Qualified",
+      "Converted",
+      "Lost",
+      "Conversion % (of signed in)",
+      "Conversion % (of visitors)",
+    ];
+    const lines = [header.map(csvCell).join(",")];
+    for (const r of report.rows) {
+      lines.push(
+        [
+          rowLabel(group, r.k),
+          r.visitors,
+          r.tried_on,
+          rate(r.tried_on, r.visitors),
+          r.tryons,
+          r.signed_in,
+          rate(r.signed_in, r.visitors),
+          rate(r.signed_in, r.tried_on),
+          r.intent,
+          r.leads,
+          r.contacted,
+          r.qualified,
+          r.converted,
+          r.lost,
+          rate(r.converted, r.signed_in),
+          rate(r.converted, r.visitors),
+        ]
+          .map(csvCell)
+          .join(",")
+      );
+    }
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    return new NextResponse(lines.join("\n"), {
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="marketing-${group}-${model}-touch-${stamp}.csv"`,
       },
     });
   } catch (err) {
     console.error("[/api/admin/analytics] Error:", err);
-    return NextResponse.json({ error: "Failed to compute funnel analytics." }, { status: 500 });
+    return NextResponse.json({ error: "Failed to compute the marketing report." }, { status: 500 });
   }
 }

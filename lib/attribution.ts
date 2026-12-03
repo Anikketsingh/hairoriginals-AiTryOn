@@ -9,7 +9,14 @@
  * meantime: a first-party cookie, which the browser then replays on every
  * request to our API for free — including /api/generate, the highest-volume
  * lead path. From there it rides the existing integration_events outbox out to
- * the CRM (see lib/webhooks/crm-payload.ts).
+ * the CRM (see lib/webhooks/crm-payload.ts), and is mirrored onto the visitor's
+ * device_sessions row (lib/attribution-store.ts) for the admin marketing report.
+ *
+ * Two cookies:
+ *   ho_attr       first touch (with the upgrade rules in shouldReplace) — what
+ *                 the CRM receives and what the report credits by default.
+ *   ho_attr_last  most recent non-direct arrival — the report's "last touch"
+ *                 model. Never sent to the CRM.
  *
  * Isomorphic: the parse/serialize helpers run in both places, and each side has
  * its own read/write accessors. Follows the NextRequest cookie convention
@@ -20,6 +27,7 @@
 import type { NextRequest, NextResponse } from "next/server";
 
 export const ATTR_COOKIE = "ho_attr";
+export const LAST_ATTR_COOKIE = "ho_attr_last";
 
 /** 90 days — matches Meta's click-attribution window. */
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 90;
@@ -136,6 +144,47 @@ export function shouldReplace(existing: Attribution | null, next: Attribution): 
   return ALLOW_PAID_UPGRADE && !existing.paid && next.paid;
 }
 
+/**
+ * Should this arrival become the last touch? Any tagged link, or a referral
+ * from another site. A bare reload or a click from one of our own pages is
+ * not a new marketing touch, so it never overwrites the last one.
+ */
+export function isMarketingTouch(attr: Attribution, currentHost: string): boolean {
+  if (attr.paid) return true;
+  if (!attr.referrer) return false;
+  try {
+    return new URL(attr.referrer).host !== currentHost;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rebuild an Attribution from untrusted JSON (a cookie the visitor can edit),
+ * keeping only known keys as clamped strings. Null if it has no valid
+ * landed_at — that timestamp is what the server keys its writes on.
+ */
+export function sanitizeAttribution(raw: unknown): Attribution | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const landedAt = typeof src.landed_at === "string" ? Date.parse(src.landed_at) : NaN;
+  if (!Number.isFinite(landedAt)) return null;
+
+  const out: Attribution = { landed_at: new Date(landedAt).toISOString(), paid: false };
+  for (const key of PARAM_KEYS) {
+    const value = src[key];
+    if (typeof value === "string" && value.trim()) {
+      out[key] = clamp(value.trim());
+      out.paid = true;
+    }
+  }
+  for (const key of ["landing_url", "landing_path", "referrer"] as const) {
+    const value = src[key];
+    if (typeof value === "string" && value.trim()) out[key] = clamp(value.trim());
+  }
+  return out;
+}
+
 /** Serialize for the cookie jar, or null if it can't be made to fit. */
 export function serializeAttribution(attr: Attribution): string | null {
   let encoded = encodeURIComponent(JSON.stringify(attr));
@@ -172,6 +221,17 @@ export function readAttributionCookie(request: NextRequest): Attribution | null 
   return deserializeAttribution(request.cookies.get(ATTR_COOKIE)?.value);
 }
 
+/** Both touches, sanitized for storage. `first` null means nothing to store. */
+export function readAttributionTouches(request: NextRequest): {
+  first: Attribution | null;
+  last: Attribution | null;
+} {
+  return {
+    first: sanitizeAttribution(readAttributionCookie(request)),
+    last: sanitizeAttribution(deserializeAttribution(request.cookies.get(LAST_ATTR_COOKIE)?.value)),
+  };
+}
+
 /**
  * Not used today — the browser writes this cookie, because document.referrer is
  * only available there. Kept as the counterpart to lib/device-cookie.ts for the
@@ -202,10 +262,22 @@ export function readClientAttribution(): Attribution | null {
  * equivalent we trust), and it is marketing provenance rather than a credential
  * — nothing is authorized on the strength of it.
  */
-export function writeClientAttribution(attr: Attribution): void {
+export function writeClientAttribution(attr: Attribution, name: string = ATTR_COOKIE): void {
   if (typeof document === "undefined") return;
   const value = serializeAttribution(attr);
   if (!value) return;
   const secure = window.location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${ATTR_COOKIE}=${value}; Max-Age=${MAX_AGE_SECONDS}; Path=/; SameSite=Lax${secure}`;
+  document.cookie = `${name}=${value}; Max-Age=${MAX_AGE_SECONDS}; Path=/; SameSite=Lax${secure}`;
+}
+
+/**
+ * Record this page load's arrival in both cookies. Synchronous on purpose:
+ * AttributionCapture calls it during the first render, so the cookies exist
+ * before any effect (useSession's POST /api/sessions among them) sends a
+ * request that the server mirrors them from.
+ */
+export function captureClientAttribution(landing: Attribution): void {
+  if (typeof window === "undefined") return;
+  if (shouldReplace(readClientAttribution(), landing)) writeClientAttribution(landing);
+  if (isMarketingTouch(landing, window.location.host)) writeClientAttribution(landing, LAST_ATTR_COOKIE);
 }

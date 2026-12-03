@@ -12,6 +12,7 @@ import { getClientIp, checkGenerateRateLimit } from "@/lib/rate-limit";
 import { recordAnalyticsEvent } from "@/lib/analytics";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { readAttributionCookie } from "@/lib/attribution";
+import { syncSessionAttributionAfter } from "@/lib/attribution-store";
 import { getKioskContext, countKioskGenerationsToday } from "@/lib/kiosk-auth";
 import { MAX_FILE_SIZE_BYTES, MAX_FILE_SIZE_MB } from "@/lib/types";
 
@@ -246,6 +247,7 @@ export async function POST(request: NextRequest) {
     });
 
     await recordAnalyticsEvent("generate_started", { productId: productId || null }, sessionId, userId);
+    syncSessionAttributionAfter(request, sessionId);
 
     // ── Return job ID immediately ──────────────────────────────
     return NextResponse.json(

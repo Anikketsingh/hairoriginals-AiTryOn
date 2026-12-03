@@ -23,6 +23,7 @@ import { ensureLeadForSession } from "@/lib/leads";
 import { sendCapiEvent } from "@/lib/meta-capi";
 import { parseJsonBody } from "@/lib/validate";
 import { maintenanceGuard } from "@/lib/maintenance";
+import { syncSessionAttributionAfter } from "@/lib/attribution-store";
 import { readAttributionCookie } from "@/lib/attribution";
 
 const bodySchema = z.object({
@@ -122,6 +123,7 @@ export async function POST(request: NextRequest) {
     }
 
     await recordAnalyticsEvent("login_completed", {}, sessionId, userId);
+    syncSessionAttributionAfter(request, sessionId);
 
     // 5b. Auto-register the user as a CRM lead the moment they sign in, and
     //     dispatch lead.created to the DC CRM so an agent is routed to them.

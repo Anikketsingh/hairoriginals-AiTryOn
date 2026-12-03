@@ -4,7 +4,7 @@
  * components/AttributionCapture.tsx
  *
  * Records how the visitor arrived (utm_*, campaign/ad ids, click ids, referrer,
- * landing URL) into the first-touch cookie read by lib/attribution.ts. Mounted
+ * landing URL) into the first- and last-touch cookies read by lib/attribution.ts. Mounted
  * once in the customer layout; renders nothing.
  *
  * Why the URL is read during render rather than in the effect: React runs child
@@ -15,26 +15,24 @@
  * before any effect anywhere has run.
  */
 
-import { useEffect, useState } from "react";
-import {
-  parseAttribution,
-  readClientAttribution,
-  shouldReplace,
-  writeClientAttribution,
-  type Attribution,
-} from "@/lib/attribution";
+import { useState } from "react";
+import { captureClientAttribution, parseAttribution } from "@/lib/attribution";
 
+/**
+ * The cookie write also happens in the initializer, not an effect. The server
+ * mirrors these cookies onto the visitor's device session (lib/attribution-store.ts)
+ * from the very first API call — useSession's POST /api/sessions, fired from
+ * an effect. An effect here would run after it (parent effects run last), so
+ * a brand-new visitor's session would be created without its campaign. The
+ * write is idempotent, so React re-running the initializer is harmless.
+ */
 export default function AttributionCapture() {
-  const [landing] = useState<Attribution | null>(() => {
+  useState(() => {
     if (typeof window === "undefined") return null;
-    return parseAttribution(window.location.search, document.referrer, window.location.href);
+    const landing = parseAttribution(window.location.search, document.referrer, window.location.href);
+    captureClientAttribution(landing);
+    return null;
   });
-
-  useEffect(() => {
-    if (!landing) return;
-    if (!shouldReplace(readClientAttribution(), landing)) return;
-    writeClientAttribution(landing);
-  }, [landing]);
 
   return null;
 }
